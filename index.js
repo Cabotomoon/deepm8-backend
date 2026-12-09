@@ -20,19 +20,74 @@ const app = express();
 const httpServer = createServer(app);
 const PORT = process.env.PORT || 3001;
 
-// 🔒 Secure OpenAI API key - NEVER expose to frontend
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+// Allow-lists used to log errors. Anything not listed is logged as 'other', so
+// SDK messages, key fragments, headers or request content can never reach logs.
+const KNOWN_ERROR_CODES = new Set([
+  'insufficient_quota', 'rate_limit_exceeded', 'invalid_api_key', 'model_not_found',
+  'context_length_exceeded', 'invalid_request_error', 'server_error',
+  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN'
+]);
+const KNOWN_ERROR_TYPES = new Set([
+  'insufficient_quota', 'invalid_request_error', 'authentication_error',
+  'permission_error', 'rate_limit_error', 'server_error', 'api_error'
+]);
 
-if (!OPENAI_API_KEY) {
-  console.error('❌ FATAL ERROR: OPENAI_API_KEY environment variable is not set');
-  console.error('Please set OPENAI_API_KEY in Railway environment variables');
-  process.exit(1);
+/**
+ * Identifies the kind of error by class (instanceof), not by its `name`: the
+ * OpenAI SDK does not set `name` on its error classes (it is always 'Error').
+ * Order matters: subclasses must be checked before their parents. Returns only
+ * controlled labels, never text taken from the error itself.
+ */
+function errorKind(error) {
+  if (error instanceof OpenAI.APIConnectionTimeoutError) return 'APIConnectionTimeoutError';
+  if (error instanceof OpenAI.APIConnectionError) return 'APIConnectionError';
+  if (error instanceof OpenAI.APIUserAbortError) return 'APIUserAbortError';
+  if (error instanceof OpenAI.APIError) return 'APIError';
+  if (error instanceof TypeError) return 'TypeError';
+  if (error instanceof RangeError) return 'RangeError';
+  if (error instanceof SyntaxError) return 'SyntaxError';
+  if (error instanceof Error) return 'Error';
+  return 'other';
 }
 
-// Initialize OpenAI client
-const openai = new OpenAI({
-  apiKey: OPENAI_API_KEY,
-});
+/**
+ * Returns only controlled, non-sensitive metadata about an error.
+ * The error object itself must never be logged or sent to clients.
+ * `kind` comes from instanceof checks; text fields come from the allow-lists
+ * above; HTTP status must be an integer between 100 and 599. Unknown values
+ * become a generic label.
+ */
+function safeErrorMeta(error) {
+  const allowed = (value, list) => {
+    if (value === undefined || value === null) return undefined;
+    return typeof value === 'string' && list.has(value) ? value : 'other';
+  };
+  const status = error?.status;
+  return {
+    kind: errorKind(error),
+    status: status === undefined || status === null
+      ? undefined
+      : (Number.isInteger(status) && status >= 100 && status <= 599 ? status : 'other'),
+    code: allowed(error?.code ?? error?.error?.code, KNOWN_ERROR_CODES),
+    type: allowed(error?.type ?? error?.error?.type, KNOWN_ERROR_TYPES)
+  };
+}
+
+// 🔒 OpenAI is optional at startup. The key is read only from the environment,
+// is never logged and is never sent to clients. Without a non-empty key the
+// client is not created and AI endpoints answer with a controlled 503.
+function createOpenAIClient() {
+  const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  try {
+    return new OpenAI({ apiKey, timeout: 30000, maxRetries: 1 });
+  } catch (error) {
+    console.error('❌ OpenAI client could not be initialised:', safeErrorMeta(error));
+    return null;
+  }
+}
+
+const openai = createOpenAIClient();
 
 // CORS configuration
 const CORS_ORIGINS = [
@@ -244,6 +299,7 @@ app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     service: 'DeepM8 Backend API',
+    ai: openai ? 'enabled' : 'disabled',
     timestamp: new Date().toISOString()
   });
 });
@@ -259,6 +315,15 @@ app.get('/health', (req, res) => {
  * - maxTokens: number (optional, default: 1000)
  */
 app.post('/api/chat', async (req, res) => {
+  // OpenAI not configured: answer before reading or logging anything from the request
+  if (!openai) {
+    return res.status(503).json({
+      error: 'AI service unavailable',
+      code: 'AI_NOT_CONFIGURED',
+      message: 'El asistente de IA no está disponible en este momento.'
+    });
+  }
+
   try {
     const {
       messages,
@@ -266,8 +331,6 @@ app.post('/api/chat', async (req, res) => {
       temperature = 0.7,
       maxTokens = 1000
     } = req.body;
-
-    console.log('📥 Request body:', JSON.stringify(req.body, null, 2));
 
     // Enhanced validation
     if (!messages || !Array.isArray(messages) || messages.length === 0) {
@@ -286,7 +349,7 @@ app.post('/api/chat', async (req, res) => {
                       typeof msg.content === 'string' &&
                       msg.content.trim().length > 0;
       if (!isValid) {
-        console.error(`❌ Invalid message at index ${index}:`, msg);
+        console.error(`❌ Invalid message at index ${index}`);
       }
       return !isValid;
     });
@@ -308,11 +371,9 @@ app.post('/api/chat', async (req, res) => {
       });
     }
 
+    // Client-provided values (model, temperature, maxTokens) are never logged
     console.log('🤖 Processing chat request:', {
-      model,
       messageCount,
-      temperature,
-      maxTokens,
       timestamp: new Date().toISOString()
     });
 
@@ -346,35 +407,63 @@ app.post('/api/chat', async (req, res) => {
     res.json(response);
 
   } catch (error) {
-    console.error('❌ Error calling OpenAI:', error);
+    // Log only safe, controlled metadata: never the error object or request content
+    console.error('❌ Error calling OpenAI:', safeErrorMeta(error));
 
-    // Handle specific OpenAI errors
-    if (error.status === 429) {
+    const status = error?.status;
+    const errorCode = error?.code ?? error?.error?.code;
+    const errorType = error?.type ?? error?.error?.type;
+    // Connection failures and timeouts (APIConnectionTimeoutError extends
+    // APIConnectionError). Plain errors without an HTTP status are NOT treated as
+    // connection errors: they may be internal programming defects.
+    const isConnectionError = error instanceof OpenAI.APIConnectionError;
+
+    // Authentication / permission problems with the configured key
+    if (status === 401 || status === 403) {
+      return res.status(503).json({
+        error: 'AI service unavailable',
+        code: 'AI_AUTH_ERROR',
+        message: 'El asistente de IA no está disponible en este momento.'
+      });
+    }
+
+    // Exhausted credits / quota: retrying will not help
+    if (status === 429 && (errorCode === 'insufficient_quota' || errorType === 'insufficient_quota')) {
+      return res.status(503).json({
+        error: 'AI service unavailable',
+        code: 'AI_QUOTA_EXCEEDED',
+        message: 'El asistente de IA no está disponible en este momento.'
+      });
+    }
+
+    // Normal rate limit
+    if (status === 429) {
       return res.status(429).json({
         error: 'Rate limit exceeded',
         message: 'Too many requests. Please try again later.'
       });
     }
 
-    if (error.status === 401) {
-      return res.status(500).json({
-        error: 'API configuration error',
-        message: 'Invalid API key configuration.'
-      });
-    }
-
-    if (error.status === 400) {
+    if (status === 400) {
       return res.status(400).json({
         error: 'Invalid request',
-        message: error.message || 'Bad request to OpenAI API'
+        message: 'La solicitud al asistente de IA no es válida. Revisa el mensaje e inténtalo de nuevo.'
       });
     }
 
-    // Generic error
+    // Connection errors, timeouts and 5xx responses from OpenAI
+    if (isConnectionError || (typeof status === 'number' && status >= 500)) {
+      return res.status(503).json({
+        error: 'AI service unavailable',
+        code: 'AI_UNAVAILABLE',
+        message: 'El asistente de IA no está disponible en este momento.'
+      });
+    }
+
+    // Generic error (no internal details are returned to the client)
     res.status(500).json({
       error: 'Internal server error',
-      message: 'Failed to process chat request',
-      details: error.message
+      message: 'Failed to process chat request'
     });
   }
 });
@@ -469,7 +558,7 @@ httpServer.listen(PORT, () => {
   console.log('🚀 DeepM8 Backend API Server');
   console.log(`📡 HTTP Server running on http://localhost:${PORT}`);
   console.log(`🔌 Socket.IO Server ready for multiplayer`);
-  console.log(`🔒 OpenAI API Key: ***${OPENAI_API_KEY.slice(-4)}`);
+  console.log(`🤖 AI assistant: ${openai ? 'enabled' : 'disabled (OpenAI not configured)'}`);
   console.log(`⏰ Started at: ${new Date().toISOString()}`);
   console.log('');
   console.log('Available endpoints:');
