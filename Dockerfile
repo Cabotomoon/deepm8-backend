@@ -11,7 +11,7 @@ COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 # Copy application source
-COPY index.js username-store.js ./
+COPY index.js username-store.js allowed-origins.js ./
 
 # Railway sets PORT automatically, expose default
 EXPOSE 3001
