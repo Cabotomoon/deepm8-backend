@@ -15,6 +15,7 @@ import {
   findByUserId,
   validateUsernameFormat
 } from './username-store.js';
+import { resolveAllowedOrigins, createOriginChecker, readOrigin } from './allowed-origins.js';
 
 const app = express();
 const httpServer = createServer(app);
@@ -89,29 +90,44 @@ function createOpenAIClient() {
 
 const openai = createOpenAIClient();
 
-// CORS configuration
-const CORS_ORIGINS = [
-  'http://localhost:5173',
-  'http://localhost:9001',
-  'http://localhost:3000',
-  'https://*.seaverse.com',
-  'https://deepm8-frontend.vercel.app',
-  'https://*.vercel.app'
-];
+// ==================== ORIGINS (CORS + handshake) ====================
+// Single source: ALLOWED_ORIGINS (see allowed-origins.js). Exact match, no wildcards, no default list and no
+// fallback: a missing or invalid configuration denies every browser origin.
+const allowedOrigins = resolveAllowedOrigins(process.env);
+const isAllowedOrigin = createOriginChecker(allowedOrigins);
+console.log(
+  allowedOrigins.ok
+    ? `ðŸ”’ Allowed origins: ${allowedOrigins.origins.length} configured`
+    : `ðŸ”’ Allowed origins: NONE (${allowedOrigins.reason} ALLOWED_ORIGINS) - every browser origin is denied`
+);
 
-// Express middleware
+// Requests that carry an Origin header must come from an allowed origin; otherwise they are rejected BEFORE any handler.
+// Requests WITHOUT an Origin header (curl, health probes, server-to-server) are not browser cross-origin requests, so they
+// pass through; /health is public. Socket.IO handshakes are stricter (see allowRequest below).
+app.use((req, res, next) => {
+  const origin = readOrigin(req.headers);
+  if (origin === undefined && !('origin' in req.headers)) return next();
+  if (isAllowedOrigin(origin)) return next();
+  return res.status(403).json({ error: 'Origin not allowed' });
+});
+
+// Express middleware (only reached with no Origin or an allowed Origin)
 app.use(cors({
-  origin: CORS_ORIGINS,
+  origin: (origin, callback) => callback(null, origin === undefined ? false : isAllowedOrigin(origin)),
   credentials: true
 }));
 app.use(express.json({ limit: '10mb' }));
 
-// Socket.IO server with CORS
+// Socket.IO server with CORS. The WebSocket handshake carries no CORS preflight, so allowRequest validates Origin itself:
+// absent, 'null', malformed or unauthorized origins are refused. Transports are unchanged.
 const io = new Server(httpServer, {
   cors: {
-    origin: CORS_ORIGINS,
+    origin: (origin, callback) => callback(null, origin === undefined ? false : isAllowedOrigin(origin)),
     methods: ['GET', 'POST'],
     credentials: true
+  },
+  allowRequest: (req, callback) => {
+    callback(null, isAllowedOrigin(readOrigin(req.headers)));
   },
   transports: ['websocket', 'polling']
 });

@@ -257,10 +257,31 @@ src/services/llmService.ts  # Ahora llama al backend en lugar de OpenAI directo
 ## 🔐 Seguridad
 
 ✅ **Token protegido**: Nunca se expone al frontend
-✅ **CORS configurado**: Solo orígenes permitidos
+✅ **CORS configurado**: Solo orígenes permitidos (ver "Orígenes permitidos" más abajo)
 ✅ **Rate limiting**: Previene abuso (básico - mejorar en producción)
 ✅ **Validación de input**: Verifica requests antes de procesar
 ✅ **.env en .gitignore**: No se sube al repositorio
+
+### Orígenes permitidos (CORS y Socket.IO)
+
+La única fuente es la variable `ALLOWED_ORIGINS` (orígenes separados por comas). **No hay lista por defecto ni fallback**:
+si falta, está vacía o es inválida, se deniegan todos los orígenes de navegador (el servidor arranca igualmente).
+
+- Formato: `https://host[:puerto]`, coincidencia **exacta**. Sin comodines (`*`), rutas, query, fragmentos ni credenciales:
+  una sola entrada inválida invalida toda la configuración.
+- `http://` solo para loopback (`localhost`, `127.0.0.1`, `[::1]`) **con puerto explícito** y solo con `NODE_ENV=development`.
+- Ejemplo staging: `ALLOWED_ORIGINS=https://tu-preview.vercel.app`.
+
+Comportamiento:
+
+| Caso | HTTP (Express) | Socket.IO (WebSocket y polling) |
+|---|---|---|
+| `Origin` autorizado | permitido, con cabeceras CORS | permitido |
+| `Origin` no autorizado, `null` o inválido | `403` antes de cualquier ruta | rechazado en el handshake (`allowRequest`) |
+| Sin cabecera `Origin` | permitido (curl, sondas, servidor a servidor; no es una petición de navegador entre orígenes), sin cabeceras CORS | **rechazado** |
+
+`GET /health` es público para sondas sin `Origin`. Un navegador siempre envía `Origin` en peticiones entre orígenes.
+Las cabeceras `Origin` las puede falsear un cliente que no sea un navegador: esto protege a los navegadores, no sustituye la autenticación.
 
 ### Mejoras de seguridad recomendadas para producción:
 
